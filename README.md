@@ -1,6 +1,6 @@
 # Dying Light LAN Fix
 
-Fixes Dying Light (new version) LAN co-op over Radmin VPN.
+Fixes Dying Light (1.55) LAN co-op over Radmin VPN.
 
 ## Problem
 
