@@ -1,5 +1,11 @@
 import frida
 import sys
+import os
+
+# Chemin compatible exe PyInstaller et script normal
+def resource_path(filename):
+    base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, filename)
 
 PROCESS_NAME = "DyingLightGame.exe"
 
@@ -9,7 +15,7 @@ def on_message(message, data):
     elif message['type'] == 'error':
         print('[ERREUR]', message['stack'])
 
-script_file = 'diag.js' if '--diag' in sys.argv else 'hook.js'
+script_file = resource_path('diag.js' if '--diag' in sys.argv else 'hook.js')
 with open(script_file, 'r') as f:
     script_code = f.read()
 

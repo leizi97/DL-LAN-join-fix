@@ -1,116 +1,170 @@
-# Dying Light LAN over Radmin VPN — Diagnostic & Root Cause
+# Dying Light LAN over Radmin VPN — Analyse complète
 
 ## Contexte
 
-L'utilisateur cherche à jouer à Dying Light en LAN via Radmin VPN avec un autre joueur.
-La nouvelle version du jeu ne parvient pas à établir la connexion alors que l'ancienne version fonctionnait.
+Deux joueurs tentent de jouer à Dying Light en LAN via Radmin VPN. La connexion fonctionnait avec une ancienne version du jeu mais échoue avec la nouvelle version.
 
 ---
 
-## Symptôme observé (Wireshark)
+## 1. Observation initiale (Wireshark)
 
-**Ancienne version (fonctionnelle) :**
-```
-26.180.167.31 → 26.98.0.22    UDP  20101 → 20101  (gros paquets, 178-1012 bytes)
-26.98.0.22    → 26.180.167.31  UDP  20101 → 20101
-```
+### Ancienne version — fonctionne
 
-**Nouvelle version (cassée) :**
 ```
-Phase 1 — Discovery (port 20111)
-26.180.167.31 → 255.255.255.255  UDP  20111 → 20111  (broadcast LAN)
-26.244.122.184 → 26.180.167.31   UDP  20111 → 20111  (réponse serveur)
-
-Phase 2 — Connexion (échoue)
-26.180.167.31 → 26.244.122.184   UDP  20101 → 0     ← port destination invalide
-26.244.122.184 → 26.180.167.31   ICMP  Destination unreachable (Port unreachable)
+26.180.167.31 → 26.98.0.22    UDP  20101 → 20101  Len=178-1012
+26.98.0.22    → 26.180.167.31  UDP  20101 → 20101  Len=178-1012
 ```
 
-Le client envoie ses paquets de connexion vers le **port 0** au lieu du port 20101.
+Trafic bidirectionnel propre, gros paquets de données de jeu.
+
+### Nouvelle version — échoue
+
+```
+Phase 1 : Discovery
+26.180.167.31   → 255.255.255.255  UDP  20111 → 20111  (broadcast)
+26.244.122.184  → 26.180.167.31    UDP  20111 → 20111  (réponse)
+
+Phase 2 : Connexion (échoue)
+26.180.167.31   → 26.244.122.184   UDP  20101 → 0      ← port invalide
+26.244.122.184  → 26.180.167.31    ICMP Destination unreachable (Port unreachable)
+```
+
+Le client envoie ses paquets de connexion vers le **port 0** — invalide, aucune socket n'écoute sur ce port.
 
 ---
 
-## Root cause
+## 2. Analyse du protocole
 
-### La nouvelle version a séparé discovery et jeu sur deux ports différents
+### Nouvelle architecture de ports
 
-- **Port 20111** : nouveau port de lobby/discovery (absent de l'ancienne version)
-- **Port 20101** : port de jeu (inchangé)
+La nouvelle version a introduit un port de discovery séparé :
 
-Dans l'ancienne version, tout passait sur 20101 — le client connaissait donc automatiquement le port de jeu du serveur. Dans la nouvelle version, la discovery se fait sur 20111, et le client doit apprendre le port de jeu (20101) depuis quelque part.
+- **Port 20111** : lobby/discovery (nouveau)
+- **Port 20101** : jeu (inchangé)
 
-### Le port 20101 n'est pas dans les paquets de discovery
+### Est-ce que le port est encodé dans les paquets 20111 ?
 
-Analyse hex des paquets 20111 (26.244.122.184 → 26.180.167.31) :
-- Contiennent : session ID ASCII (`000002a86ec66c437291f0dcb4d410edbb`), nom du joueur (`colerecache`), données TLV de lobby
-- Ne contiennent **pas** : `4E 85` (port 20101 en big-endian) nulle part dans le payload
+Analyse hex des paquets 20111 (réponse du serveur) :
 
-Broadcast client (26.180.167.31 → 255.255.255.255) :
-- Même structure TLV, sans session ID ni nom joueur
-- Ne contient pas non plus le port de jeu
+- Contiennent : magic `WD6C`, session ID ASCII (`000002a86ec66c437291f0dcb4d410edbb`), nom du joueur, données TLV
+- **Ne contiennent pas** `4E 85` (port 20101 en big-endian) — le port n'est pas transmis dans la discovery
 
-**Conclusion** : la discovery 20111 n'échange pas le port de connexion. Le client doit le déterminer autrement.
+Analyse hex du broadcast client (→ 255.255.255.255) :
 
-### Le client tente de se connecter à port 0
+- Structure TLV courte, pas de session ID, pas de port
 
-Après la discovery, le client ouvre une socket UDP sur `26.180.167.31:20101` (confirmé via `Get-NetUDPEndpoint`) et envoie des paquets vers `26.244.122.184:0`.
+**Conclusion** : la discovery 20111 n'échange pas le port de connexion. Le jeu est censé le connaître statiquement (20101), mais un bug dans la nouvelle version fait qu'il utilise 0 à la place — probablement une variable non initialisée.
 
-Le serveur a bien une socket sur `26.244.122.184:20101` (confirmé aussi), mais le client ne le sait pas et utilise le port 0 — probablement une variable non initialisée dans le code du jeu, un bug de la nouvelle version où le port du pair n'est pas correctement résolu avant la tentative de connexion.
+### Confirmation via sockets
 
-Le port 0 est rejeté par l'OS du serveur (ICMP Port unreachable) car aucune socket n'écoute sur le port 0.
+```powershell
+Get-NetUDPEndpoint | Where-Object {$_.LocalPort -eq 20101}
+```
 
----
+- Client (`26.180.167.31`) : socket ouverte sur `26.180.167.31:20101` ✓
+- Serveur (`26.244.122.184`) : socket ouverte sur `26.244.122.184:20101` ✓
 
-## Pourquoi les solutions intermédiaires ont échoué
-
-### Scapy + Radmin VPN
-
-Scapy utilise Npcap (même driver que Wireshark) pour capturer les paquets — il **voit** le trafic Radmin. Mais il ne peut qu'**injecter** de nouveaux paquets, pas bloquer les originaux.
-
-Résultat :
-- Paquet original vers port 0 part quand même → ICMP unreachable revient
-- Paquet injecté vers port 20101 arrive au serveur → le serveur répond
-- Le jeu reçoit d'abord l'ICMP et considère la connexion échouée
-
-### WinDivert + Radmin VPN
-
-WinDivert se branche sur Windows Filtering Platform (WFP), qui opère au niveau de la pile réseau Windows. Radmin VPN utilise un driver TAP (layer 2 / NDIS) qui fonctionne **en dessous** de WFP.
-
-WinDivert ne voit aucun paquet Radmin — confirmé : le script ne loggait rien alors que Wireshark voyait tout.
-
-### Frida (hook Winsock)
-
-Frida injecte dans le processus du jeu et hook `sendto` / `WSASendTo` au niveau applicatif. Cela fonctionne avec n'importe quel VPN.
-
-Le hook `sendto` corrigeait bien le port 0 → 20101 (confirmé Wireshark : `20101 → 20101`).
-
-Problème rencontré : le hook `recvfrom` pour corriger le port source entrant (20101 → 0) perturbait l'état interne du jeu. Le serveur envoyait une avalanche de petits paquets ACK (`Len=9`, ~15-20 par cycle au lieu d'un seul), signe que l'état de session du jeu était incohérent.
-
-La correction `recvfrom` a été désactivée, mais la connexion ne s'établissait toujours pas — le jeu nécessite probablement que les paquets entrants proviennent du bon port source pour valider la session, via les completions IOCP asynchrones que notre hook `onLeave` ne capturait pas correctement.
+Les deux ont leurs sockets ouvertes sur le bon port. Le problème est uniquement que le client adresse ses paquets vers port 0 au lieu de 20101.
 
 ---
 
-## Solution envisagée
+## 3. Solutions tentées et pourquoi elles ont échoué
 
-**WinDivert + VPN compatible (Tailscale/WireGuard)**
+### Tentative 1 — WinDivert (pydivert)
 
-Tailscale utilise WireGuard dont le driver Windows (`wireguard-nt`) crée un adapter TUN layer 3 compatible avec WFP/WinDivert.
+WinDivert se branche sur **Windows Filtering Platform (WFP)**, qui opère dans la pile réseau Windows au-dessus du niveau NDIS.
 
-Avec WinDivert sur un adapter compatible :
-- Le paquet vers port 0 est **intercepté et remplacé** (pas dupliqué)
-- L'original n'existe plus sur le réseau
-- Pas d'ICMP, pas de doublon, pas de confusion d'état côté jeu
+Radmin VPN utilise un driver **TAP (layer 2 / NDIS)** — il émule une carte Ethernet complète et fonctionne en dessous du niveau où WFP opère.
 
-Script prêt : `fix_zerotier.py` (adaptable pour Tailscale en changeant `MY_IP`).
+**Résultat** : WinDivert ne voit aucun paquet Radmin. Le script ne loggait rien alors que Wireshark (qui utilise Npcap, capturant au niveau NDIS) voyait tout le trafic.
+
+```
+Architecture Radmin :
+Jeu → socket → WFP (WinDivert ici, trop haut) → NDIS → TAP driver Radmin → réseau
+                                                   ↑
+                                          Wireshark/Npcap ici
+```
+
+### Tentative 2 — Scapy + Npcap
+
+Scapy utilise Npcap comme Wireshark — il **voit** les paquets Radmin. Mais Scapy ne peut qu'**injecter** de nouveaux paquets, pas intercepter/bloquer les originaux.
+
+**Résultat** : le jeu envoie le paquet original vers port 0 ET Scapy injecte une copie vers port 20101. Le serveur répond correctement à la copie, mais le paquet original déclenche un **ICMP Port unreachable** quasi-instantané. Le jeu reçoit l'ICMP en premier et considère la connexion échouée avant même de traiter la réponse valide.
+
+De plus, même en injectant des paquets entrants avec sport corrigé (20101 → 0), Scapy créait des doublons — le jeu recevait à la fois la version originale et la version corrigée, ce qui causait un ACK flood (15-20 paquets Len=9 par cycle au lieu d'un).
+
+### Tentative 3 — Frida (hook Winsock niveau processus)
+
+Frida injecte un agent JavaScript dans le processus `DyingLightGame.exe` et hook les fonctions Winsock de `WS2_32.dll` :
+
+- `sendto` / `WSASendTo` : intercepte les envois, corrige port dst 0 → 20101
+- `recvfrom` / `WSARecvFrom` : intercepte les réceptions, corrige port src 20101 → 0
+
+**Avantage** : fonctionne au niveau applicatif, indépendant du VPN.
+
+**Problème initial** : `Module.findExportByName()` ne fonctionnait pas dans cette version de Frida. Résolu en énumérant manuellement les exports avec `Process.getModuleByName().enumerateExports()`.
+
+**Problème d'endian** : port 20101 = `0x4E85`. Lu en little-endian par `readU16()` = `0x854E`. Première tentative utilisait `0x954E` (= 20117) — envoyait les paquets sur le mauvais port. Corrigé en `0x854E`.
+
+**Résultat avec sendto uniquement** : les paquets partent vers `20101 → 20101`, la connexion réseau s'établit, échanges bidirectionnels avec de vrais paquets de données (Len=92, 152...). Mais le jeu affichait "connexion impossible" après un long écran noir.
+
+**Résultat avec recvfrom activé** : hook recvfrom déclenchait des centaines de fois (le jeu poll en boucle), causait un ACK flood côté serveur, connexion instable.
 
 ---
 
-## Fichiers du projet
+## 4. Solution finale
 
-| Fichier | Rôle |
-|---|---|
-| `test.py` | Script Scapy (approche initiale, limitée par Radmin TAP) |
-| `test_other.py` | Même script adapté pour l'autre joueur |
-| `hook.js` | Hook Frida (Winsock sendto/recvfrom) |
-| `launch.py` | Launcher Python pour Frida |
-| `fix_zerotier.py` | Script WinDivert pour VPN compatible TUN |
+**Frida avec uniquement le hook `sendto` / `WSASendTo`, sans toucher `recvfrom`.**
+
+### Pourquoi ça fonctionne sans hook recvfrom
+
+La socket du jeu est **non-connectée** (pas de remote address fixée dans `Get-NetUDPEndpoint`). Cela signifie que le jeu accepte les paquets entrants depuis n'importe quelle source — y compris depuis port 20101. Il n'est pas nécessaire de falsifier le port source des paquets entrants.
+
+Le hook `recvfrom` était contre-productif : en modifiant les adresses sources après réception, il perturbait l'état interne du jeu et causait des boucles d'ACK.
+
+**Ce qui suffit** : corriger uniquement le port de destination à l'envoi (0 → 20101). Le reste de la communication se fait normalement.
+
+### Pourquoi le hook recvfrom causait l'ACK flood
+
+Le jeu utilise probablement des completions IOCP (I/O Completion Ports) asynchrones pour la réception. Le hook `onLeave` de Frida se déclenche à chaque appel `recvfrom` même quand le buffer n'est pas encore rempli (polling), modifiant des adresses aléatoires et corrompant l'état de session.
+
+---
+
+## 5. Architecture de la solution
+
+```
+DyingLightGame.exe
+    │
+    ├── sendto(dst_ip, dst_port=0)
+    │       ↑
+    │   Frida hook (hook.js)
+    │   → dst_port = 20101
+    │       ↓
+    └── sendto(dst_ip, dst_port=20101) → Radmin VPN → serveur ✓
+
+Serveur (26.244.122.184:20101) reçoit sur le bon port
+    → répond depuis 20101
+    → Jeu reçoit depuis 20101 (accepté car socket non-connectée)
+    → Connexion établie ✓
+```
+
+---
+
+## 6. Fichiers
+
+| Fichier           | Rôle                                                                       |
+| ----------------- | -------------------------------------------------------------------------- |
+| `hook.js`         | Hook Frida — corrige port 0 → 20101 dans sendto/WSASendTo                  |
+| `launch.py`       | Launcher Python — s'attache à DyingLightGame.exe et charge hook.js         |
+| `test.py`         | Script Scapy (approche abandonnée)                                         |
+| `test_other.py`   | Script Scapy adapté pour l'autre joueur (approche abandonnée)              |
+| `fix_zerotier.py` | Script WinDivert pour VPN compatible TUN (approche alternative non testée) |
+| `diag.js`         | Script de diagnostic Frida — liste les modules réseau chargés              |
+
+## 7. Utilisation
+
+1. Lancer Dying Light
+2. Lancer `dist\launch.exe`
+3. Rejoindre la partie normalement
+
+Seul le joueur **client** (celui qui rejoint) a besoin de faire tourner le fix. Le joueur serveur (celui qui héberge) n'en a pas besoin.

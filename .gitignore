@@ -1,0 +1,15 @@
+# PyInstaller
+dist/
+build/
+*.spec
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+
+# Frida / diag
+diag.js
+test.py
+test_other.py
+fix_zerotier.py
