@@ -15,7 +15,7 @@ No VPN change required — works with Radmin VPN.
 ## Usage
 
 1. Launch Dying Light
-2. Run `launch.exe` **as Administrator**
+2. Run `launch.exe`
 3. Join your friend's game normally
 
 Only the **client** (the player joining) needs to run the fix. The host does not.
