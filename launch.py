@@ -16,7 +16,7 @@ def on_message(message, data):
         print('[ERREUR]', message['stack'])
 
 script_file = resource_path('diag.js' if '--diag' in sys.argv else 'hook.js')
-with open(script_file, 'r') as f:
+with open(script_file, 'r', encoding='utf-8') as f:
     script_code = f.read()
 
 print(f"[*] Attachement a {PROCESS_NAME}...")
